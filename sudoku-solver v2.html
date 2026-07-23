@@ -1,0 +1,372 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AI ナンプレ解決ツール</title>
+    <!-- Tesseract.js (OCRライブラリ) の読み込み -->
+    <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
+    <style>
+        body {
+            font-family: 'Helvetica Neue', Arial, sans-serif;
+            background-color: #eceff1;
+            margin: 0;
+            padding: 20px;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            color: #37474f;
+        }
+
+        h1 {
+            margin-bottom: 10px;
+            font-size: 1.8rem;
+            text-align: center;
+        }
+
+        .container {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            max-width: 500px;
+            width: 100%;
+        }
+
+        /* カメラエリア */
+        #camera-container {
+            position: relative;
+            width: 100%;
+            max-width: 400px;
+            aspect-ratio: 1 / 1;
+            background: #000;
+            border-radius: 12px;
+            overflow: hidden;
+            box-shadow: 0 4px 12px rgba(0,0,0,0.15);
+        }
+
+        #video {
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+        }
+
+        /* 赤いガイド枠 */
+        #guide-box {
+            position: absolute;
+            top: 5%;
+            left: 5%;
+            width: 90%;
+            height: 90%;
+            border: 3px solid #ff1744;
+            box-sizing: border-box;
+            pointer-events: none;
+            box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.5); /* 枠外を暗くする */
+        }
+
+        /* ボタンエリア */
+        .controls {
+            margin: 15px 0;
+            display: flex;
+            gap: 10px;
+            width: 100%;
+            justify-content: center;
+        }
+
+        button {
+            padding: 12px 24px;
+            font-size: 1rem;
+            font-weight: bold;
+            border: none;
+            border-radius: 8px;
+            cursor: pointer;
+            transition: background 0.2s;
+        }
+
+        .btn-primary { background-color: #2979ff; color: white; }
+        .btn-primary:hover { background-color: #2962ff; }
+        .btn-success { background-color: #00e676; color: #1b5e20; }
+        .btn-success:hover { background-color: #00c853; }
+        .btn-danger { background-color: #ff1744; color: white; }
+
+        /* ナンプレグリッド */
+        #sudoku-grid {
+            display: grid;
+            grid-template-columns: repeat(9, 1fr);
+            grid-template-rows: repeat(9, 1fr);
+            width: 100%;
+            max-width: 400px;
+            aspect-ratio: 1 / 1;
+            border: 3px solid #37474f;
+            background-color: #37474f;
+            gap: 1px;
+            margin-top: 15px;
+            box-shadow: 0 4px 12px rgba(0,0,0,0.15);
+        }
+
+        .cell {
+            background-color: white;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            font-size: 1.2rem;
+            font-weight: bold;
+        }
+
+        /* 3x3の太線区切り */
+        .cell:nth-child(3n) { border-right: 2px solid #37474f; }
+        .cell:nth-child(9n) { border-right: none; }
+        #sudoku-grid > div:nth-child(n+19):nth-child(-n+27),
+        #sudoku-grid > div:nth-child(n+46):nth-child(-n+54) {
+            border-bottom: 2px solid #37474f;
+        }
+
+        .cell input {
+            width: 100%;
+            height: 100%;
+            border: none;
+            text-align: center;
+            font-size: 1.3rem;
+            font-weight: bold;
+            color: #37474f;
+            outline: none;
+        }
+
+        /* 認識された数字と、解答された数字の色分け */
+        .cell input.original { color: #1565c0; background-color: #e3f2fd; }
+        .cell input.solved { color: #2e7d32; background-color: #e8f5e9; font-weight: 900; }
+
+        #status {
+            margin-top: 10px;
+            font-weight: bold;
+            color: #d50000;
+            min-height: 24px;
+        }
+
+        /* 非表示のキャンバス（画像処理用） */
+        #hidden-canvas { display: none; }
+    </style>
+</head>
+<body>
+
+<div class="container">
+    <h1>📸 AI ナンプレソルバー</h1>
+    <p style="font-size: 0.85rem; margin: 0 0 10px 0; text-align: center; color: #546e7a;">
+        ナンプレの枠線が赤いガイド枠にピッタリ重なるようにして撮影してください。
+    </p>
+
+    <!-- カメラプレビュー -->
+    <div id="camera-container">
+        <video id="video" autoplay playsinline muted></video>
+        <div id="guide-box"></div>
+    </div>
+
+    <div class="controls">
+        <button id="btn-capture" class="btn-primary">📷 撮影して解析</button>
+        <button id="btn-solve" class="btn-success" disabled>⚡ 解く！</button>
+        <button id="btn-clear" class="btn-danger">🔄 リセット</button>
+    </div>
+
+    <div id="status">カメラ起動中...</div>
+
+    <!-- 編集・結果用グリッド -->
+    <div id="sudoku-grid"></div>
+</div>
+
+<canvas id="hidden-canvas"></canvas>
+
+<script>
+    const video = document.getElementById('video');
+    const btnCapture = document.getElementById('btn-capture');
+    const btnSolve = document.getElementById('btn-solve');
+    const btnClear = document.getElementById('btn-clear');
+    const statusDiv = document.getElementById('status');
+    const gridDiv = document.getElementById('sudoku-grid');
+    const canvas = document.getElementById('hidden-canvas');
+    const ctx = canvas.getContext('2d');
+
+    let board = Array(9).fill().map(() => Array(9).fill(0));
+
+    // 1. カメラの起動
+    navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment', width: 800, height: 800 } })
+        .then(stream => {
+            video.srcObject = stream;
+            statusDiv.textContent = "カメラ準備完了。枠に合わせて撮影してください。";
+        })
+        .catch(err => {
+            console.error(err);
+            statusDiv.textContent = "カメラの起動に失敗しました。カメラの権限を確認してください。";
+        });
+
+    // 9x9の入力グリッドを作成
+    function createGrid() {
+        gridDiv.innerHTML = '';
+        for (let r = 0; r < 9; r++) {
+            for (let c = 0; c < 9; c++) {
+                const cell = document.createElement('div');
+                cell.className = 'cell';
+                const input = document.createElement('input');
+                input.type = 'tel'; // スマホで数字キーボードを出す
+                input.maxLength = 1;
+                input.dataset.row = r;
+                input.dataset.col = c;
+                
+                input.addEventListener('input', (e) => {
+                    const val = parseInt(e.target.value);
+                    if (val >= 1 && val <= 9) {
+                        board[r][c] = val;
+                        input.className = 'original';
+                    } else {
+                        board[r][c] = 0;
+                        input.value = '';
+                        input.className = '';
+                    }
+                });
+
+                cell.appendChild(input);
+                gridDiv.appendChild(cell);
+            }
+        }
+    }
+    createGrid();
+
+    // 2. 撮影と画像解析（OCR）
+    btnCapture.addEventListener('click', async () => {
+        statusDiv.textContent = "画像解析中... (10〜20秒かかります)";
+        btnCapture.disabled = true;
+
+        // ガイド枠の部分を切り抜いてCanvasに描画
+        const size = Math.min(video.videoWidth, video.videoHeight);
+        canvas.width = 450; // 9で割り切れるサイズ
+        canvas.height = 450;
+        
+        // 中央部分を正方形にクロップ
+        const sx = (video.videoWidth - size) / 2;
+        const sy = (video.videoHeight - size) / 2;
+        ctx.drawImage(video, sx, sy, size, size, 0, 0, 450, 450);
+
+        // Tesseractの初期化
+        const worker = await Tesseract.createWorker('eng');
+        await worker.setParameters({
+            tessedit_char_whitelist: '123456789', // 数字のみ認識
+        });
+
+        const cellSize = 50; // 450px / 9マス
+        
+        // 各マスを個別にOCRにかける
+        for (let r = 0; r < 9; r++) {
+            for (let c = 0; c < 9; c++) {
+                statusDiv.textContent = `解析中... (${r*9 + c + 1}/81マス)`;
+                
+                // 1マスの画像を取り出す
+                const cellCanvas = document.createElement('canvas');
+                cellCanvas.width = cellSize;
+                cellCanvas.height = cellSize;
+                const cellCtx = cellCanvas.getContext('2d');
+                
+                // 枠線の余白を少し削って数字だけを抽出
+                const padding = 6;
+                cellCtx.drawImage(canvas, 
+                    c * cellSize + padding, r * cellSize + padding, cellSize - padding*2, cellSize - padding*2,
+                    0, 0, cellSize, cellSize
+                );
+
+                // コントラスト調整（二値化）でOCR精度を上げる
+                const imgData = cellCtx.getImageData(0, 0, cellSize, cellSize);
+                const data = imgData.data;
+                let blackPixels = 0;
+                for (let i = 0; i < data.length; i += 4) {
+                    const brightness = 0.34 * data[i] + 0.5 * data[i + 1] + 0.16 * data[i + 2];
+                    // 閾値処理
+                    const v = brightness < 120 ? 0 : 255; 
+                    data[i] = data[i+1] = data[i+2] = v;
+                    if(v === 0) blackPixels++;
+                }
+                cellCtx.putImageData(imgData, 0, 0);
+
+                // マスの中に黒い部分（数字）がある程度ある場合のみOCRを実行
+                // （真っ白な空欄マスをスルーして高速化するため）
+                if (blackPixels > 40 && blackPixels < 800) { 
+                    const { data: { text } } = await worker.recognize(cellCanvas);
+                    const num = parseInt(text.trim());
+                    if (num >= 1 && num <= 9) {
+                        board[r][c] = num;
+                        const input = document.querySelector(`input[data-row="${r}"][data-col="${c}"]`);
+                        input.value = num;
+                        input.className = 'original';
+                    }
+                }
+            }
+        }
+
+        await worker.terminate();
+        statusDiv.textContent = "解析完了！間違っている箇所があれば手動で修正し、「解く！」を押してください。";
+        btnCapture.disabled = false;
+        btnSolve.disabled = false;
+    });
+
+    // 3. ナンプレ解答アルゴリズム（バックトラッキング法）
+    btnSolve.addEventListener('click', () => {
+        statusDiv.textContent = "計算中...";
+        
+        if (solve(board)) {
+            statusDiv.textContent = "解けました！";
+            // 結果を画面に反映
+            for (let r = 0; r < 9; r++) {
+                for (let c = 0; c < 9; c++) {
+                    const input = document.querySelector(`input[data-row="${r}"][data-col="${c}"]`);
+                    if (!input.classList.contains('original')) {
+                        input.value = board[r][c];
+                        input.className = 'solved';
+                    }
+                }
+            }
+        } else {
+            statusDiv.textContent = "この問題は解けません。数字の誤認識がないか確認してください。";
+        }
+    });
+
+    // リセット
+    btnClear.addEventListener('click', () => {
+        board = Array(9).fill().map(() => Array(9).fill(0));
+        createGrid();
+        btnSolve.disabled = true;
+        statusDiv.textContent = "リセットしました。";
+    });
+
+    // --- ソルバーのロジック ---
+    function solve(grid) {
+        for (let row = 0; row < 9; row++) {
+            for (let col = 0; col < 9; col++) {
+                if (grid[row][col] === 0) {
+                    for (let num = 1; num <= 9; num++) {
+                        if (isValid(grid, row, col, num)) {
+                            grid[row][col] = num;
+                            if (solve(grid)) return true;
+                            grid[row][col] = 0; // バックトラック
+                        }
+                    }
+                    return false; // 解なし
+                }
+            }
+        }
+        return true; // 全て埋まった
+    }
+
+    function isValid(grid, row, col, num) {
+        // 行と列のチェック
+        for (let x = 0; x < 9; x++) {
+            if (grid[row][x] === num || grid[x][col] === num) return false;
+        }
+        // 3x3マスのチェック
+        let startRow = row - row % 3;
+        let startCol = col - col % 3;
+        for (let i = 0; i < 3; i++) {
+            for (let j = 0; j < 3; j++) {
+                if (grid[i + startRow][j + startCol] === num) return false;
+            }
+        }
+        return true;
+    }
+</script>
+</body>
+</html>
